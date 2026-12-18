@@ -1155,7 +1155,7 @@ static void drawDecor(Mood m, uint32_t now) {
       break;
     }
     case MOOD_HAPPY: {
-      static const int8_t sx[4] = {16, 144, 30, 130}, sy[4] = {20, 22, 46, 44};
+      static const int16_t sx[4] = {16, 144, 30, 130}, sy[4] = {20, 22, 46, 44};
       for (int i = 0; i < 4; i++) {
         if (((now / 160) + i) % 3 == 0) continue;
         sparkle(sx[i], sy[i], 3, rgb565(255, 230, 90));
@@ -1178,7 +1178,7 @@ static void drawDecor(Mood m, uint32_t now) {
     case MOOD_CUTE: {
       cv->fillRoundRect(22, 82, 15, 7, 3, rgb565(255, 90, 140));
       cv->fillRoundRect(123, 82, 15, 7, 3, rgb565(255, 90, 140));
-      static const int8_t hx[3] = {136, 24, 128};
+      static const int16_t hx[3] = {136, 24, 128};
       for (int i = 0; i < 3; i++) {
         float ph = fmodf(now / 1000.0f + i * 0.6f, 1.8f) / 1.8f;
         heart(hx[i], 110 - (int)(ph * 80), 2 + (i == 0), rgb565(255, 235, 245));
