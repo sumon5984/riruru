@@ -1,19 +1,32 @@
 /*
  * SMD Hot-Air Blower Controller  --  ESP32-WROOM-32 (38-pin DevKit)
- * Hardware : 2x KY-040 encoder (Temp + Fan), ILI9341 2.8" 240x320 TFT (jio f120b), TTP223 touch,
+ * Hardware : 2x KY-040 encoder (Temp + Fan), ILI9341 2.8" 240x320 TFT, TTP223 touch,
  *            reed switch, MAX6675 + K-type, triac/SSR heater, PWM fan, buzzer
  * Libraries: Adafruit GFX Library (canvas + fonts only), TFT_eSPI (display driver)
  *
- * v6 (this file): DISPLAY PORTED TO ILI9341 (TFT_eSPI)
- *   - ST7735 / Adafruit_ST7735 removed.
- *   - The whole UI is still drawn on a 160x128 off-screen canvas and then scaled
- *     1.875x (nearest neighbour) to 300x240, centered on the 320x240 landscape screen.
- *   - Copy User_Setup.h (provided with this sketch) into the TFT_eSPI library folder.
- *   - Temp / Fan / Heater / PID / Safety code is unchanged from v5.
+ * v7.0  (display rewrite, control/safety logic unchanged)
+ *   - Panel orientation / colour order / inversion are now set from CODE (see DISPLAY_* below),
+ *     so the User_Setup.h values for TFT_INVERSION_* and TFT_RGB_ORDER no longer matter.
+ *     They can also be changed live over Serial:  inv 0/1 | bgr 0/1 | flip 0-3  (then "save")
+ *   - Native 320x240 rendering with anti-aliased shapes (no more scaled-up pixels)
+ *   - Strip renderer (2 x 320x30 buffers) + DMA: low RAM, fast, tear-free
+ *   - Spring/critically-damped eye animation, timeline blinks, micro-saccades, fade between screens
+ *   - Better logos: fan, thermometer, heat-waves, hearts, sparkles ...
  *
- * Display wiring (VSPI):
- *   TFT SCK -> GPIO18, TFT MOSI(SDI) -> GPIO23, CS -> GPIO5, DC -> GPIO16, RST -> GPIO17,
- *   LED/backlight -> GPIO4 (PWM). MISO is not connected (GPIO19 belongs to the MAX6675).
+ *   - Display wiring (VSPI):  SCK -> GPIO18, MOSI(SDI) -> GPIO23, CS -> GPIO15,
+ *                             DC -> GPIO2,  RST -> GPIO4,  MISO not connected.
+ *   - GPIO4 is the TFT reset, so the backlight is NOT controlled by this code
+ *     (PIN_TFT_BL = -1). Connect the LED/BL pin of the display to 3.3V (always on).
+ *   - Required User_Setup.h (TFT_eSPI):
+ *         #define ILI9341_DRIVER
+ *         #define TFT_MISO -1
+ *         #define TFT_MOSI 23
+ *         #define TFT_SCLK 18
+ *         #define TFT_CS   15
+ *         #define TFT_DC    2
+ *         #define TFT_RST   4
+ *         #define SPI_FREQUENCY 40000000      (use 27000000 if you see glitches)
+ *         (do not define TFT_BL; keep the LOAD_ font defines)
  *
  * Settings menu: hold both encoder buttons together for 2 seconds.
  *      Fan button (short press)  = next item, turn any encoder to change the value,
@@ -27,6 +40,9 @@
 #include <Adafruit_GFX.h>          // must come before TFT_eSPI (GFXcanvas16 + GFX fonts)
 #include <TFT_eSPI.h>
 #include <Fonts/FreeSansBold9pt7b.h>
+#include <Fonts/FreeSansBold12pt7b.h>
+#include <Fonts/FreeSansBold24pt7b.h>
+#include <Fonts/FreeSans9pt7b.h>
 #include <Preferences.h>
 #include <math.h>
 #include "esp_task_wdt.h"
@@ -34,7 +50,7 @@
 // =====================================================================
 //  PIN MAP  (TFT SPI pins are configured in TFT_eSPI User_Setup.h)
 // =====================================================================
-#define PIN_TFT_BL     4
+#define PIN_TFT_BL     -1      // -1 = backlight not controlled (GPIO4 is TFT RST). Wire BL to 3.3V
 #define PIN_TC_SCK     22
 #define PIN_TC_CS      21
 #define PIN_TC_SO      19
@@ -53,7 +69,15 @@
 // =====================================================================
 //  CONFIG
 // =====================================================================
-#define TFT_ROTATION     1      // landscape 320x240. If the picture is upside down use 3
+#define TFT_ROTATION     1      // landscape 320x240 (the real orientation is set by DISPLAY_FLIP)
+
+// ---- panel fixes (can also be changed live from Serial and saved) ----
+#define DISPLAY_INVERT   0      // 0 = normal, 1 = inverted.  Colours inverted (white<->black)? toggle this
+#define DISPLAY_BGR      0      // 0 = RGB panel, 1 = BGR panel. Red and blue swapped? toggle this
+#define DISPLAY_FLIP     1      // 0 = none (old, mirrored picture), 1 = mirror fix A,
+                                // 2 = mirror fix B (= A rotated 180 deg), 3 = rotated 180 deg only
+                                // Picture readable but upside-down? use 2 instead of 1.
+#define USE_DMA          1      // 1 = DMA transfer (fast). Set 0 if your TFT_eSPI/core combo has DMA issues
 
 // 0 = robot eyes only in SLEEP (default). 1 = eyes also while the gun is cooling down
 #define EYES_DURING_COOL 0
@@ -119,7 +143,7 @@ const float    HOT_FAN_OFF_C   = 48.0f;
 
 static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static inline int   clampi(int v, int lo, int hi)       { return v < lo ? lo : (v > hi ? hi : v); }
-static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+static constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
   return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
 }
 
@@ -335,6 +359,9 @@ int      autoOffMin = AUTO_OFF_DEFAULT_MIN;
 bool     buzzMute = false;
 uint32_t runMin = 0, runAccMs = 0;
 
+// panel configuration (runtime, saved in NVS)
+int dispInv = DISPLAY_INVERT, dispBgr = DISPLAY_BGR, dispFlip = DISPLAY_FLIP;
+
 // color palette for eyes / effects (editable in Settings)
 #define PAL_N 8
 static const uint16_t PAL[PAL_N] = {0xFFFF, 0x7EFF, 0x5FF1, 0xFF08, 0xFC63, 0xFBD7, 0xABDF, 0xFA28};
@@ -360,6 +387,9 @@ static void saveSettings() {
   prefs.putUInt("runm", runMin);
   prefs.putInt("eyec", eyeColIdx);
   prefs.putInt("fxc", fxColIdx);
+  prefs.putInt("dinv", dispInv);
+  prefs.putInt("dbgr", dispBgr);
+  prefs.putInt("dflp", dispFlip);
   settingsDirty = false;
 }
 static void loadSettings() {
@@ -392,6 +422,9 @@ static void loadSettings() {
   runMin = prefs.getUInt("runm", 0);
   eyeColIdx = clampi(prefs.getInt("eyec", 0), 0, PAL_N - 1);
   fxColIdx  = clampi(prefs.getInt("fxc", 0), 0, PAL_N - 1);
+  dispInv  = clampi(prefs.getInt("dinv", DISPLAY_INVERT), 0, 1);
+  dispBgr  = clampi(prefs.getInt("dbgr", DISPLAY_BGR), 0, 1);
+  dispFlip = clampi(prefs.getInt("dflp", DISPLAY_FLIP), 0, 3);
   g_setpoint = setpointC;
 }
 
@@ -556,7 +589,11 @@ static void setCpu(uint32_t mhz) { if (getCpuFrequencyMhz() != mhz) setCpuFreque
 
 static uint32_t lastActivityMs = 0;
 static uint8_t blLevel = 255;
-static void setBacklight(uint8_t v) { blLevel = v; PWM_WRITE(PIN_TFT_BL, CH_BL, v); }
+// Backlight is not controlled when PIN_TFT_BL < 0 (display BL wired to 3.3V)
+static void setBacklight(uint8_t v) {
+  blLevel = v;
+  if (PIN_TFT_BL >= 0) PWM_WRITE(PIN_TFT_BL, CH_BL, v);
+}
 static void activity(uint32_t now) { lastActivityMs = now; }
 
 static void applyChannel(int c, uint32_t now, bool toast) {
@@ -689,58 +726,242 @@ static void runtimeTick(uint32_t now) {
 }
 
 // =====================================================================
-//  DISPLAY  (160x128 landscape canvas -> scaled to the ILI9341 320x240)
+//  DISPLAY  : native 320x240, strip renderer (2 x 320x30 RAM buffers) + DMA
 // =====================================================================
-#define SCR_W 160
-#define SCR_H 128
-
-// physical panel (landscape) and the scaled picture
-#define DST_W    300          // 160 * 1.875
-#define DST_H    240          // 128 * 1.875
-#define DST_XOFF 10           // (320 - 300) / 2
-#define DST_YOFF 0
-#define STRIP_H  16           // rows pushed per SPI burst (DST_H must be a multiple)
+#define SCR_W    320
+#define SCR_H    240
+#define STRIP_H  30            // SCR_H must be a multiple of STRIP_H
+#define LS       2.0f          // eye / decoration "logical 160x120" -> pixels
 
 TFT_eSPI tft = TFT_eSPI();
-GFXcanvas16 *cv = nullptr;
-static uint8_t  xmap[DST_W];
-static uint8_t  ymap[DST_H];
-static uint16_t stripBuf[DST_W * STRIP_H];
+static GFXcanvas16 *cvs[2] = {nullptr, nullptr};
+static GFXcanvas16 *cv = nullptr;       // canvas of the strip being drawn
+static uint16_t    *fb = nullptr;       // its pixel buffer (native RGB565)
+static int          oy = 0;             // screen y of the first row of the current strip
+static bool         dmaOk = false;
 
 static const uint16_t WHITE = 0xFFFF;
 static uint16_t eyeC = 0xFFFF, fxC = 0xFFFF;   // current eye / effect colors
 
-static void buildScaleMaps() {
-  for (int x = 0; x < DST_W; x++) xmap[x] = (uint8_t)(x * SCR_W / DST_W);
-  for (int y = 0; y < DST_H; y++) ymap[y] = (uint8_t)(y * SCR_H / DST_H);
+static const uint16_t C_PANEL = rgb565(10, 17, 38);
+static const uint16_t C_EDGE  = rgb565(28, 48, 98);
+static const uint16_t C_GREY  = rgb565(150, 165, 200);
+
+// panel orientation / colour order / inversion -> sent straight to the ILI9341
+static void applyPanelCfg() {
+  uint8_t flip = 0;
+  switch (dispFlip) { case 1: flip = 0x80; break; case 2: flip = 0x40; break; case 3: flip = 0xC0; break; default: break; }
+  uint8_t madctl = 0x20 | flip | (dispBgr ? 0x08 : 0x00);   // 0x20 = MV (landscape)
+  tft.writecommand(0x36); tft.writedata(madctl);
+  tft.writecommand(dispInv ? 0x21 : 0x20);                  // INVON / INVOFF
 }
 
-// Scale the canvas up and push it to the panel in horizontal strips.
-static void pushFrame() {
-  const uint16_t *src = cv->getBuffer();
-  tft.startWrite();
-  for (int y0 = 0; y0 < DST_H; y0 += STRIP_H) {
-    for (int r = 0; r < STRIP_H; r++) {
-      const uint16_t *srow = src + ymap[y0 + r] * SCR_W;
-      uint16_t *d = stripBuf + r * DST_W;
-      for (int x = 0; x < DST_W; x++) d[x] = srow[xmap[x]];
-    }
-    tft.pushImage(DST_XOFF, DST_YOFF + y0, DST_W, STRIP_H, stripBuf);
+// ---------------------------------------------------------------------
+//  Pixel primitives (all write into the current strip, anti-aliased)
+// ---------------------------------------------------------------------
+static inline uint16_t mix565(uint16_t bg, uint16_t fg, uint8_t a) {
+  if (a == 255) return fg;
+  if (a == 0) return bg;
+  uint32_t b = (bg | ((uint32_t)bg << 16)) & 0x07E0F81FUL;
+  uint32_t f = (fg | ((uint32_t)fg << 16)) & 0x07E0F81FUL;
+  uint32_t al = (a + 4) >> 3;                        // 0..32
+  uint32_t r = (((f - b) * al) >> 5) + b;
+  r &= 0x07E0F81FUL;
+  return (uint16_t)(r | (r >> 16));
+}
+static inline bool rowVis(int y0, int y1) { return y1 >= oy && y0 < oy + STRIP_H; }
+
+static inline void putPx(int x, int y, uint16_t c, uint8_t a) {
+  y -= oy;
+  if ((unsigned)x >= SCR_W || (unsigned)y >= STRIP_H) return;
+  uint16_t *p = fb + y * SCR_W + x;
+  *p = (a == 255) ? c : mix565(*p, c, a);
+}
+static void hSpan(int x0, int x1, int y, uint16_t c, uint8_t a) {   // [x0, x1)
+  y -= oy;
+  if ((unsigned)y >= STRIP_H) return;
+  if (x0 < 0) x0 = 0;
+  if (x1 > SCR_W) x1 = SCR_W;
+  if (x1 <= x0) return;
+  uint16_t *p = fb + y * SCR_W + x0;
+  if (a == 255) { for (int i = x0; i < x1; i++) *p++ = c; }
+  else { for (int i = x0; i < x1; i++, p++) *p = mix565(*p, c, a); }
+}
+// horizontal span with fractional (anti-aliased) ends
+static void spanAA(float xa, float xb, int y, uint16_t c, uint8_t a = 255) {
+  if (xb <= xa || a == 0) return;
+  if (y - oy < 0 || y - oy >= STRIP_H) return;
+  int ia = (int)floorf(xa), ib = (int)floorf(xb);
+  if (ia == ib) { putPx(ia, y, c, (uint8_t)(a * (xb - xa))); return; }
+  putPx(ia, y, c, (uint8_t)(a * (1.0f - (xa - ia))));
+  hSpan(ia + 1, ib, y, c, a);
+  float fr = xb - ib;
+  if (fr > 0.004f) putPx(ib, y, c, (uint8_t)(a * fr));
+}
+
+static void fillRRect(float x, float y, float w, float h, float r, uint16_t c, uint8_t a = 255) {
+  if (w <= 0 || h <= 0) return;
+  int ys = max((int)floorf(y), oy), ye = min((int)ceilf(y + h), oy + STRIP_H);
+  r = min(r, min(w, h) * 0.5f);
+  for (int py = ys; py < ye; py++) {
+    float yc = py + 0.5f;
+    float vc = clampf(min(py + 1.0f, y + h) - max((float)py, y), 0, 1);
+    float dy = 0;
+    if (yc < y + r) dy = y + r - yc; else if (yc > y + h - r) dy = yc - (y + h - r);
+    float inset = dy > 0 ? r - sqrtf(max(0.0f, r * r - dy * dy)) : 0;
+    spanAA(x + inset, x + w - inset, py, c, (uint8_t)(a * vc));
   }
-  tft.endWrite();
+}
+static void fillCircleAA(float cx, float cy, float r, uint16_t c, uint8_t a = 255) {
+  int ys = max((int)floorf(cy - r - 1), oy), ye = min((int)ceilf(cy + r + 1), oy + STRIP_H);
+  for (int py = ys; py < ye; py++) {
+    float dy = fabsf(py + 0.5f - cy);
+    float vc = clampf(r + 0.5f - dy, 0, 1);
+    if (vc <= 0) continue;
+    float hw = max(sqrtf(max(0.0f, r * r - dy * dy)), 0.6f);
+    spanAA(cx - hw, cx + hw, py, c, (uint8_t)(a * vc));
+  }
+}
+static void ringAA(float cx, float cy, float r, float th, uint16_t c, uint8_t a = 255) {
+  float ro = r + th * 0.5f, ri = max(0.0f, r - th * 0.5f);
+  int ys = max((int)floorf(cy - ro - 1), oy), ye = min((int)ceilf(cy + ro + 1), oy + STRIP_H);
+  for (int py = ys; py < ye; py++) {
+    float dy = fabsf(py + 0.5f - cy);
+    float vc = clampf(ro + 0.5f - dy, 0, 1);
+    if (vc <= 0) continue;
+    float ho = max(sqrtf(max(0.0f, ro * ro - dy * dy)), 0.6f);
+    uint8_t aa = (uint8_t)(a * vc);
+    if (dy < ri) {
+      float hi = sqrtf(ri * ri - dy * dy);
+      spanAA(cx - ho, cx - hi, py, c, aa);
+      spanAA(cx + hi, cx + ho, py, c, aa);
+    } else spanAA(cx - ho, cx + ho, py, c, aa);
+  }
+}
+// thick line with round caps
+static void lineAA(float x0, float y0, float x1, float y1, float th, uint16_t c, uint8_t a = 255) {
+  float r = th * 0.5f;
+  int xs = max(0, (int)floorf(min(x0, x1) - r - 1)), xe = min(SCR_W, (int)ceilf(max(x0, x1) + r + 1));
+  int ys = max((int)floorf(min(y0, y1) - r - 1), oy), ye = min((int)ceilf(max(y0, y1) + r + 1), oy + STRIP_H);
+  float dx = x1 - x0, dy = y1 - y0, l2 = dx * dx + dy * dy;
+  for (int py = ys; py < ye; py++) {
+    for (int px = xs; px < xe; px++) {
+      float qx = px + 0.5f - x0, qy = py + 0.5f - y0;
+      float t = l2 > 0 ? clampf((qx * dx + qy * dy) / l2, 0, 1) : 0;
+      float ex = qx - t * dx, ey = qy - t * dy;
+      float cov = clampf(r + 0.5f - sqrtf(ex * ex + ey * ey), 0, 1);
+      if (cov > 0) putPx(px, py, c, (uint8_t)(a * cov));
+    }
+  }
+}
+static void heartAA(float cx, float cy, float s, uint16_t c, uint8_t a = 255) {
+  float ext = s * 1.4f;
+  int ys = max((int)floorf(cy - ext), oy), ye = min((int)ceilf(cy + ext), oy + STRIP_H);
+  int xs = max(0, (int)floorf(cx - ext)), xe = min(SCR_W, (int)ceilf(cx + ext));
+  float k = 1.0f / (s * 1.15f);
+  for (int py = ys; py < ye; py++) {
+    for (int px = xs; px < xe; px++) {
+      int hit = 0;
+      for (int sy = 0; sy < 2; sy++) for (int sx = 0; sx < 2; sx++) {
+        float X = (px + 0.25f + 0.5f * sx - cx) * k;
+        float Y = (cy - (py + 0.25f + 0.5f * sy)) * k + 0.1f;
+        float q = X * X + Y * Y - 1.0f;
+        if (q * q * q - X * X * Y * Y * Y <= 0) hit++;
+      }
+      if (hit) putPx(px, py, c, (uint8_t)(a * hit / 4));
+    }
+  }
+}
+static void sparkleAA(float x, float y, float s, uint16_t c, uint8_t a = 255) {
+  if (s < 0.8f) return;
+  lineAA(x - s, y, x + s, y, 2.0f, c, a);
+  lineAA(x, y - s, x, y + s, 2.0f, c, a);
+  lineAA(x - s * 0.45f, y - s * 0.45f, x + s * 0.45f, y + s * 0.45f, 1.4f, c, a);
+  lineAA(x - s * 0.45f, y + s * 0.45f, x + s * 0.45f, y - s * 0.45f, 1.4f, c, a);
+}
+static void smileAA(float cx, float my, float hw, float depth, float th, uint16_t c) {
+  const int N = 14;
+  float px = cx - hw, py = my;
+  for (int i = 1; i <= N; i++) {
+    float x = -hw + 2.0f * hw * i / N;
+    float y = my + depth * (1.0f - (x * x) / (hw * hw));
+    lineAA(px, py, cx + x, y, th, c);
+    px = cx + x; py = y;
+  }
+}
+static void zAA(float x, float y, float s, uint16_t c, uint8_t a) {
+  float th = max(2.0f, s * 0.2f);
+  lineAA(x, y, x + s, y, th, c, a);
+  lineAA(x + s, y, x, y + s, th, c, a);
+  lineAA(x, y + s, x + s, y + s, th, c, a);
+}
+
+static void fillGradient(uint8_t r0, uint8_t g0, uint8_t b0, uint8_t r1, uint8_t g1, uint8_t b1) {
+  for (int r = 0; r < STRIP_H; r++) {
+    float t = (oy + r) / (float)(SCR_H - 1);
+    uint16_t c = rgb565((uint8_t)(r0 + (r1 - r0) * t), (uint8_t)(g0 + (g1 - g0) * t), (uint8_t)(b0 + (b1 - b0) * t));
+    uint16_t *p = fb + r * SCR_W;
+    for (int x = 0; x < SCR_W; x++) *p++ = c;
+  }
 }
 
 // ---------------------------------------------------------------------
-//  Text helpers
+//  Text helpers (Adafruit GFX fonts on the strip canvas)
 // ---------------------------------------------------------------------
-static void textAt(const char *s, int x, int y, uint16_t col, uint8_t size = 1) {
-  cv->setFont(NULL); cv->setTextSize(size); cv->setTextColor(col); cv->setCursor(x, y); cv->print(s);
-}
-static void textCenter(const char *s, int cx, int y, uint16_t col, uint8_t size = 1) {
+static int textW(const char *s, const GFXfont *f) {
   int16_t x1, y1; uint16_t w, h;
-  cv->setFont(NULL); cv->setTextSize(size);
-  cv->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
-  cv->setTextColor(col); cv->setCursor(cx - w / 2 - x1, y); cv->print(s);
+  cv->setFont(f); cv->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  return w;
+}
+static void textL(const char *s, int x, int baseline, uint16_t col, const GFXfont *f) {
+  if (!rowVis(baseline - 40, baseline + 12)) return;
+  cv->setFont(f); cv->setTextColor(col); cv->setCursor(x, baseline - oy); cv->print(s);
+}
+static void textC(const char *s, int cx, int baseline, uint16_t col, const GFXfont *f) {
+  if (!rowVis(baseline - 40, baseline + 12)) return;
+  int16_t x1, y1; uint16_t w, h;
+  cv->setFont(f); cv->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  cv->setTextColor(col); cv->setCursor(cx - w / 2 - x1, baseline - oy); cv->print(s);
+}
+static void textR(const char *s, int xr, int baseline, uint16_t col, const GFXfont *f) {
+  if (!rowVis(baseline - 40, baseline + 12)) return;
+  int16_t x1, y1; uint16_t w, h;
+  cv->setFont(f); cv->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  cv->setTextColor(col); cv->setCursor(xr - w - x1, baseline - oy); cv->print(s);
+}
+
+// "SET 250" + degree sign + "C"  (the GFX fonts have no degree glyph)
+static void tempText(const char *pre, int val, int cx, int baseline, uint16_t col, const GFXfont *f) {
+  if (!rowVis(baseline - 40, baseline + 12)) return;
+  char b[20]; snprintf(b, sizeof b, "%s%d", pre, val);
+  int16_t x1, y1, cx1, cy1; uint16_t w, h, cw, ch;
+  cv->setFont(f);
+  cv->getTextBounds(b, 0, 0, &x1, &y1, &w, &h);
+  cv->getTextBounds("C", 0, 0, &cx1, &cy1, &cw, &ch);
+  int total = w + 3 + 5 + 2 + cw;
+  int x = cx - total / 2;
+  textL(b, x - x1, baseline, col, f);
+  ringAA(x + w + 3 + 2.5f, baseline + cy1 + 3.0f, 2.0f, 1.4f, col);
+  textL("C", x + w + 10 - cx1, baseline, col, f);
+}
+
+// big value: 24pt number + unit ("%" or degree-C), vertically centred on cyc
+static void bigValue(int cx, int cyc, const char *num, bool temp, uint16_t col) {
+  if (!rowVis(cyc - 30, cyc + 30)) return;
+  int16_t x1, y1, ux1, uy1; uint16_t w, h, uw, uh;
+  cv->setFont(&FreeSansBold24pt7b); cv->getTextBounds(num, 0, 0, &x1, &y1, &w, &h);
+  const char *u = temp ? "C" : "%";
+  cv->setFont(&FreeSansBold12pt7b); cv->getTextBounds(u, 0, 0, &ux1, &uy1, &uw, &uh);
+  int deg = temp ? 9 : 0;
+  int total = w + 5 + deg + uw;
+  int x = cx - total / 2;
+  int base = cyc - y1 - h / 2;
+  int top = base + y1;
+  textL(num, x - x1, base, col, &FreeSansBold24pt7b);
+  int ux = x + w + 5;
+  if (temp) { ringAA(ux + 3.5f, top + 5.5f, 3.2f, 2.3f, col); ux += 9; }
+  int ubase = temp ? top - uy1 : base;
+  textL(u, ux - ux1, ubase, col, &FreeSansBold12pt7b);
 }
 
 static uint16_t chColor(int i) {
@@ -753,111 +974,109 @@ static uint16_t chColor(int i) {
 }
 
 // ---------------------------------------------------------------------
-//  NORMAL UI (used whenever the machine is not sleeping)
+//  Logos / widgets
 // ---------------------------------------------------------------------
-static void drawBar(int x, int y, int w, int h, float frac, uint16_t fill, uint16_t track) {
-  cv->fillRoundRect(x, y, w, h, h / 2, track);
-  int f = (int)(w * clampf(frac, 0, 1));
-  if (f >= h) cv->fillRoundRect(x, y, f, h, h / 2, fill);
-  else if (f > 1) cv->fillRoundRect(x, y, h, h, h / 2, fill);
-}
-
-// big value: 3 digits of size-3 font + small unit (bold look by double printing)
-static void bigValue(int cx, int ytop, const char *num, const char *unit, bool deg, uint16_t col) {
-  int tw = (int)strlen(num) * 18, uw = (int)strlen(unit) * 12, ex = deg ? 5 : 0;
-  int x = cx - (tw + 2 + ex + uw) / 2;
-  cv->setFont(NULL); cv->setTextColor(col);
-  cv->setTextSize(3);
-  cv->setCursor(x, ytop);     cv->print(num);
-  cv->setCursor(x + 1, ytop); cv->print(num);
-  int ux = x + tw + 2;
-  cv->setTextSize(2);
-  if (deg) { cv->drawCircle(ux + 2, ytop + 3, 2, col); ux += 5; }
-  int uy = deg ? ytop : ytop + 8;
-  cv->setCursor(ux, uy);     cv->print(unit);
-  cv->setCursor(ux + 1, uy); cv->print(unit);
-}
-
-static void drawFanBig(int cx, int cy, int r, bool spin, uint32_t now, uint16_t col) {
-  float a = spin ? now * 0.012f : 0.0f;
-  for (int i = 0; i < 3; i++) {
-    float t = a + i * 2.0944f;
-    int bx = cx + (int)(r * 0.55f * cosf(t)), by = cy + (int)(r * 0.55f * sinf(t));
-    cv->fillCircle(bx, by, (int)(r * 0.42f), col);
-    int tx = cx + (int)(r * 0.95f * cosf(t + 0.35f)), ty = cy + (int)(r * 0.95f * sinf(t + 0.35f));
-    cv->fillCircle(tx, ty, (int)(r * 0.22f), col);
+static void drawBar(float x, float y, float w, float h, float frac, uint16_t fill, uint16_t track) {
+  if (!rowVis((int)y - 1, (int)(y + h) + 1)) return;
+  fillRRect(x, y, w, h, h * 0.5f, track);
+  float f = w * clampf(frac, 0, 1);
+  if (f > 1.0f) {
+    float fw = max(f, h);
+    fillRRect(x, y, fw, h, h * 0.5f, fill);
+    fillRRect(x + h * 0.35f, y + h * 0.14f, max(0.0f, fw - h * 0.7f), h * 0.3f, h * 0.15f, WHITE, 70);
   }
 }
 
-static void drawThermo(int cx, float frac) {
-  uint16_t line = rgb565(225, 232, 255), red = rgb565(255, 60, 70);
-  cv->fillRoundRect(cx - 5, 5, 10, 29, 5, line);
-  cv->fillRoundRect(cx - 3, 7, 6, 25, 3, rgb565(9, 15, 34));
-  int fh = 4 + (int)(21 * clampf(frac, 0, 1));
-  cv->fillRoundRect(cx - 2, 31 - fh + 2, 4, fh, 2, red);
-  cv->fillCircle(cx, 36, 7, line);
-  cv->fillCircle(cx, 36, 5, red);
-  for (int i = 0; i < 4; i++) cv->drawFastHLine(cx + 9, 9 + i * 5, (i & 1) ? 3 : 5, red);
+// smooth swirling 3-blade fan, built from tapered circles
+static void drawFanLogo(float cx, float cy, float r, float ang, uint16_t col, uint16_t hub) {
+  if (!rowVis((int)(cy - r - 2), (int)(cy + r + 2))) return;
+  for (int i = 0; i < 3; i++) {
+    float base = ang + i * 2.0944f;
+    for (int k = 0; k <= 9; k++) {
+      float t = k / 9.0f;
+      float a = base + t * 0.95f;
+      float rad = r * (0.20f + 0.76f * t);
+      float sz = r * (0.09f + 0.23f * sinf(3.14159f * (0.12f + 0.74f * t)));
+      fillCircleAA(cx + rad * cosf(a), cy + rad * sinf(a), sz, col);
+    }
+  }
+  fillCircleAA(cx, cy, r * 0.24f, col);
+  fillCircleAA(cx, cy, r * 0.10f, hub);
+}
+
+static void drawThermo(float cx, float top, float frac, uint16_t merc) {
+  if (!rowVis((int)top - 2, (int)top + 62)) return;
+  uint16_t line = rgb565(225, 232, 255);
+  fillRRect(cx - 7, top, 14, 42, 7, line);
+  fillRRect(cx - 4.5f, top + 2.5f, 9, 37, 4.5f, C_PANEL);
+  float mh = 5 + 30 * clampf(frac, 0, 1);
+  fillRRect(cx - 2.8f, top + 43 - mh, 5.6f, mh + 4, 2.8f, merc);
+  fillCircleAA(cx, top + 47, 10.5f, line);
+  fillCircleAA(cx, top + 47, 8.0f, merc);
+  fillCircleAA(cx - 2.5f, top + 44.5f, 2.2f, WHITE, 90);
+  for (int i = 0; i < 4; i++)
+    lineAA(cx + 12, top + 6 + i * 8, cx + 12 + ((i & 1) ? 4 : 8), top + 6 + i * 8, 1.8f, rgb565(120, 135, 175));
 }
 
 static void drawWaves(int x, int y, uint16_t col, bool anim, uint32_t now) {
+  if (!rowVis(y - 4, y + 34)) return;
   float ph = anim ? now * 0.008f : 0.0f;
   for (int i = 0; i < 3; i++) {
-    int px = 0, py = 0;
-    for (int yy = 0; yy <= 18; yy += 2) {
-      int xx = x + 3 + i * 7 + (int)(2.6f * sinf(yy * 0.55f + ph + i * 0.8f));
-      if (yy) { cv->drawLine(px, py, xx, y + yy, col); cv->drawLine(px + 1, py, xx + 1, y + yy, col); }
+    float px = 0, py = 0;
+    for (int yy = 0; yy <= 28; yy += 4) {
+      float xx = x + 5 + i * 9 + 3.0f * sinf(yy * 0.42f + ph + i * 0.8f);
+      if (yy) lineAA(px, py, xx, y + yy, 2.6f, col);
       px = xx; py = y + yy;
     }
   }
 }
 
-static void drawStatus(const char *txt, uint16_t col, bool anim, uint32_t now) {
-  int16_t x1, y1; uint16_t tw, th;
-  cv->setFont(&FreeSansBold9pt7b);
-  cv->getTextBounds(txt, 0, 0, &x1, &y1, &tw, &th);
-  bool icon = tw < 118;
-  int x = (SCR_W - (int)tw - (icon ? 30 : 0)) / 2;
-  if (icon) { cv->setFont(NULL); drawWaves(x, 101, col, anim, now); cv->setFont(&FreeSansBold9pt7b); x += 30; }
-  cv->setTextColor(col); cv->setCursor(x - x1, 118); cv->print(txt);
-  cv->setFont(NULL);
+static float fanAng = 0;
+static float fanBarV = 0, fanBarVel = 0, tempBarV = 0, tempBarVel = 0;
+static float uiSmooth(float cur, float tgt, float &vel, float st, float dt) {
+  float om = 2.0f / st, x = om * dt;
+  float ex = 1.0f / (1.0f + x + 0.48f * x * x + 0.235f * x * x * x);
+  float ch = cur - tgt, tmp = (vel + om * ch) * dt;
+  vel = (vel - om * tmp) * ex;
+  return tgt + (ch + tmp) * ex;
 }
 
-static void drawMainUI(const SensorSnap &s, uint32_t now) {
+// ---------------------------------------------------------------------
+//  NORMAL UI
+// ---------------------------------------------------------------------
+static void renderMain(const SensorSnap &s, uint32_t now) {
   char b[24];
-  uint16_t panel = rgb565(9, 15, 34), edge = rgb565(22, 40, 85);
-  cv->fillScreen(rgb565(2, 5, 12));
-  cv->fillRoundRect(2, 2, 76, 91, 6, panel);   cv->drawRoundRect(2, 2, 76, 91, 6, edge);
-  cv->fillRoundRect(82, 2, 76, 91, 6, panel);  cv->drawRoundRect(82, 2, 76, 91, 6, edge);
-  cv->drawFastVLine(79, 12, 72, rgb565(14, 55, 105));
-  cv->drawFastVLine(80, 6, 83, rgb565(40, 150, 235));
-  cv->drawFastVLine(81, 12, 72, rgb565(14, 55, 105));
-  cv->drawFastHLine(6, 96, 148, rgb565(40, 110, 200));
+  fillGradient(4, 8, 20, 1, 3, 8);
 
-  // ---- left: fan ----
+  fillRRect(6, 6, 150, 172, 14, C_EDGE);   fillRRect(7.5f, 7.5f, 147, 169, 12.5f, C_PANEL);
+  fillRRect(164, 6, 150, 172, 14, C_EDGE); fillRRect(165.5f, 7.5f, 147, 169, 12.5f, C_PANEL);
+
+  // ---- left card : fan ----
   bool adjusting = now < adjustUntil;
-  cv->fillRoundRect(27, 6, 26, 26, 6, rgb565(35, 120, 255));
-  drawFanBig(40, 19, 10, g_outFan > 1, now, WHITE);
+  fillRRect(59, 16, 44, 44, 12, rgb565(35, 120, 255));
+  fillRRect(61, 17.5f, 40, 16, 9, WHITE, 30);
+  drawFanLogo(81, 38, 17, fanAng, WHITE, rgb565(35, 120, 255));
   snprintf(b, sizeof b, "%d", fanCmdPct);
-  bigValue(40, 40, b, "%", false, WHITE);
-  drawBar(8, 76, 64, 10, fanCmdPct / 100.0f, rgb565(50, 150, 255), rgb565(20, 45, 120));
+  bigValue(81, 112, b, false, WHITE);
+  textC("FAN SPEED", 81, 148, C_GREY, &FreeSans9pt7b);
+  drawBar(18, 156, 126, 12, fanBarV, rgb565(50, 150, 255), rgb565(20, 45, 120));
 
-  // ---- right: temperature ----
+  // ---- right card : temperature ----
   int live = s.valid ? (int)lroundf(s.real) : 0;
   float tf = s.valid ? clampf((s.real - 20.0f) / (float)(SET_MAX_C - 20), 0, 1) : 0;
-  drawThermo(120, tf);
+  uint16_t merc = mix565(rgb565(70, 170, 255), rgb565(255, 60, 70), (uint8_t)(tf * 255));
+  drawThermo(239, 16, tf, merc);
   snprintf(b, sizeof b, "CH%d", curCh + 1);
-  cv->fillRoundRect(134, 5, 22, 11, 3, chColor(curCh));
-  textCenter(b, 145, 7, 0x0000);
+  fillRRect(266, 14, 42, 22, 8, chColor(curCh));
+  textC(b, 287, 31, 0x0000, &FreeSansBold9pt7b);
   if (adjusting || !s.valid) snprintf(b, sizeof b, "%d", setpointC);
   else snprintf(b, sizeof b, "%d", live);
-  bigValue(120, 40, b, "C", true, s.valid ? WHITE : rgb565(255, 70, 70));
+  bigValue(239, 112, b, true, s.valid ? WHITE : rgb565(255, 70, 70));
   if (s.valid) {
-    if (adjusting) snprintf(b, sizeof b, "NOW %dC", live); else snprintf(b, sizeof b, "SET %dC", setpointC);
-    textCenter(b, 120, 66, rgb565(150, 165, 200));
+    if (adjusting) tempText("NOW ", live, 239, 148, C_GREY, &FreeSans9pt7b);
+    else tempText("SET ", setpointC, 239, 148, C_GREY, &FreeSans9pt7b);
   }
-  float frac = (s.valid && setpointC > 0) ? clampf(s.real / (float)setpointC, 0, 1) : 0;
-  drawBar(86, 76, 68, 10, frac, rgb565(255, 55, 50), rgb565(75, 35, 130));
+  drawBar(176, 156, 126, 12, tempBarV, merc, rgb565(40, 30, 90));
 
   // ---- bottom: status ----
   const char *txt = ""; uint16_t col = rgb565(40, 230, 70); bool anim = false;
@@ -875,7 +1094,14 @@ static void drawMainUI(const SensorSnap &s, uint32_t now) {
   else if (now < reachedUntil || fabsf(setpointC - s.real) <= 5.0f) { txt = "Hot Air Ready"; col = rgb565(40, 230, 70); anim = true; }
   else if (peakActive) { txt = "Peak Power"; col = rgb565(255, 130, 30); anim = true; }
   else { txt = "Heating..."; col = rgb565(255, 160, 40); anim = true; }
-  drawStatus(txt, col, anim, now);
+
+  fillRRect(6, 186, 308, 48, 14, col, 80);
+  fillRRect(7.5f, 187.5f, 305, 45, 12.5f, C_PANEL);
+  int tw = textW(txt, &FreeSansBold12pt7b);
+  bool icon = tw < 220;
+  int total = tw + (icon ? 36 : 0), x0 = 160 - total / 2;
+  if (icon) drawWaves(x0, 196, col, anim, now);
+  textL(txt, x0 + (icon ? 36 : 0), 218, col, &FreeSansBold12pt7b);
 }
 
 // ---------------------------------------------------------------------
@@ -885,31 +1111,37 @@ static bool calUi = false;
 static int  calSel = 0;     // 0 Offset,1 Fan min,2 Airflow,3 Auto-off,4 Buzzer,5 Eye color,6 FX color
 #define CAL_ITEMS 7
 
-static void drawSettings(const SensorSnap &s) {
-  cv->fillScreen(0x0000);
-  textCenter("SETTINGS", 80, 2, rgb565(255, 210, 60));
-  cv->drawFastHLine(0, 12, SCR_W, 0x39E7);
-  char l[CAL_ITEMS][26];
-  snprintf(l[0], 26, "Offset     %+d C", (int)g_offset);
-  snprintf(l[1], 26, "Fan min    %d %%", (int)g_fanMinPct);
-  snprintf(l[2], 26, "Airflow cal  %s", g_calOn ? "ON" : "OFF");
-  if (autoOffMin) snprintf(l[3], 26, "Auto-off   %d min", autoOffMin);
-  else snprintf(l[3], 26, "Auto-off   OFF");
-  snprintf(l[4], 26, "Buzzer     %s", buzzMute ? "MUTE" : "ON");
-  snprintf(l[5], 26, "Eye color  %s", PAL_NAME[eyeColIdx]);
-  snprintf(l[6], 26, "FX color   %s", PAL_NAME[fxColIdx]);
+static void renderSettings(const SensorSnap &s) {
+  fillGradient(6, 8, 18, 2, 3, 8);
+  textC("SETTINGS", 160, 24, rgb565(255, 210, 60), &FreeSansBold12pt7b);
+  lineAA(12, 32, 308, 32, 1.4f, 0x39E7);
+
+  static const char *lab[CAL_ITEMS] = {"Offset", "Fan min", "Airflow cal", "Auto-off", "Buzzer", "Eye color", "FX color"};
+  char val[CAL_ITEMS][16];
+  snprintf(val[0], 16, "%+d C", (int)g_offset);
+  snprintf(val[1], 16, "%d %%", (int)g_fanMinPct);
+  snprintf(val[2], 16, "%s", g_calOn ? "ON" : "OFF");
+  if (autoOffMin) snprintf(val[3], 16, "%d min", autoOffMin); else snprintf(val[3], 16, "OFF");
+  snprintf(val[4], 16, "%s", buzzMute ? "MUTE" : "ON");
+  snprintf(val[5], 16, "%s", PAL_NAME[eyeColIdx]);
+  snprintf(val[6], 16, "%s", PAL_NAME[fxColIdx]);
+
   for (int i = 0; i < CAL_ITEMS; i++) {
-    int y = 17 + i * 12;
-    if (i == calSel) cv->fillRect(0, y - 2, SCR_W, 12, rgb565(40, 50, 90));
-    textAt(l[i], 6, y, i == calSel ? WHITE : rgb565(170, 175, 200));
-    if (i == 5) cv->fillRoundRect(142, y - 1, 14, 9, 2, PAL[eyeColIdx]);
-    if (i == 6) cv->fillRoundRect(142, y - 1, 14, 9, 2, PAL[fxColIdx]);
+    int y = 38 + i * 22;
+    if (!rowVis(y - 2, y + 22)) continue;
+    bool sel = (i == calSel);
+    if (sel) fillRRect(8, y, 304, 20, 7, rgb565(40, 56, 110));
+    textL(lab[i], 18, y + 15, sel ? WHITE : rgb565(170, 175, 200), &FreeSansBold9pt7b);
+    if (i >= 5) {
+      fillRRect(266, y + 4, 30, 12, 5, PAL[i == 5 ? eyeColIdx : fxColIdx]);
+      textR(val[i], 258, y + 15, sel ? rgb565(255, 210, 60) : rgb565(200, 205, 225), &FreeSansBold9pt7b);
+    } else textR(val[i], 300, y + 15, sel ? rgb565(255, 210, 60) : rgb565(200, 205, 225), &FreeSansBold9pt7b);
   }
-  textCenter("FAN btn: next   TEMP btn: save", 80, 104, rgb565(120, 125, 150));
-  char r[32];
-  snprintf(r, sizeof r, "Raw %.1fC   Use %lu.%luh", isnan(s.raw) ? 0.0f : s.raw,
+  textC("FAN btn: next     TEMP btn: save", 160, 210, rgb565(120, 125, 150), &FreeSans9pt7b);
+  char r[40];
+  snprintf(r, sizeof r, "Raw %.1fC     Use %lu.%luh", isnan(s.raw) ? 0.0f : s.raw,
            (unsigned long)(runMin / 60), (unsigned long)((runMin % 60) / 6));
-  textCenter(r, 80, 116, rgb565(120, 200, 255));
+  textC(r, 160, 230, rgb565(120, 200, 255), &FreeSans9pt7b);
 }
 
 // ---------------------------------------------------------------------
@@ -921,8 +1153,9 @@ enum Mood : uint8_t {
   MOOD_LOOK, MOOD_THINK, MOOD_RELAX, MOOD_SNIFF,
   MOOD_COUNT };
 
-// asym: -1..1, height difference between the left and right eye
+// asym: -1..1, height difference between the left and right eye.  All values in logical units (x2 = px)
 struct EyeP { float w, h, r, lidFlat, lidSlope, lidBot, happy, asym; };
+static_assert(sizeof(EyeP) == 8 * sizeof(float), "EyeP must be 8 floats");
 
 // order must match enum Mood
 static const EyeP MD[MOOD_COUNT] = {
@@ -943,30 +1176,35 @@ static const EyeP MD[MOOD_COUNT] = {
 };
 
 struct Eyes {
-  EyeP cur{40, 5, 2.5f, 0, 0, 0, 0, 0}, tgt{40, 5, 2.5f, 0, 0, 0, 0, 0};
-  float lookX = 0, lookY = 0, tLookX = 0, tLookY = 0, blink = 0, bob = 0;
-  uint32_t nextBlink = 1500, blinkEnd = 0, nextLook = 800, nextDouble = 0;
-  bool blinking = false;
+  EyeP cur{40, 5, 2.5f, 0, 0, 0, 0, 0};
+  float vel[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float lookX = 0, lookY = 0, tLookX = 0, tLookY = 0, vLX = 0, vLY = 0, blink = 0, bob = 0;
+  uint32_t nextBlink = 1500, blinkStart = 0, nextLook = 800;
+  bool blinking = false, slowBlink = false;
   Mood mood = MOOD_SLEEP;
+  float gLook = 0, gCy = 56, gHm = 1;     // geometry computed once per frame
 } eyes;
 
-static inline void approach(float &c, float t, float k) { c += (t - c) * k; }
+// critically damped spring: smooth, no overshoot, stable for any dt
+static inline float smoothDamp(float cur, float tgt, float &vel, float st, float dt) {
+  float om = 2.0f / st, x = om * dt;
+  float ex = 1.0f / (1.0f + x + 0.48f * x * x + 0.235f * x * x * x);
+  float ch = cur - tgt, tmp = (vel + om * ch) * dt;
+  vel = (vel - om * tmp) * ex;
+  return tgt + (ch + tmp) * ex;
+}
 
 static void eyesUpdate(float dt, uint32_t now, Mood m) {
   eyes.mood = m;
-  eyes.tgt = MD[m];
 
-  float tau = 0.085f;
-  if (m == MOOD_SLEEP || m == MOOD_DEEP || m == MOOD_DREAM || m == MOOD_YAWN) tau = 0.22f;
-  else if (m == MOOD_SLEEPY) tau = 0.20f;
-  else if (m == MOOD_SURPRISE) tau = 0.05f;
-  float k = 1.0f - expf(-dt / tau);
-  approach(eyes.cur.w, eyes.tgt.w, k);   approach(eyes.cur.h, eyes.tgt.h, k);
-  approach(eyes.cur.r, eyes.tgt.r, k);   approach(eyes.cur.lidFlat, eyes.tgt.lidFlat, k);
-  approach(eyes.cur.lidSlope, eyes.tgt.lidSlope, k);
-  approach(eyes.cur.lidBot, eyes.tgt.lidBot, k);
-  approach(eyes.cur.happy, eyes.tgt.happy, k);
-  approach(eyes.cur.asym, eyes.tgt.asym, k);
+  float st = 0.09f;                                   // shape smoothing time (s)
+  if (m == MOOD_SLEEP || m == MOOD_DEEP || m == MOOD_DREAM || m == MOOD_YAWN) st = 0.26f;
+  else if (m == MOOD_SLEEPY) st = 0.22f;
+  else if (m == MOOD_SURPRISE) st = 0.045f;
+  else if (m == MOOD_CUTE || m == MOOD_HAPPY) st = 0.11f;
+  const float *t = (const float *)&MD[m];
+  float *c = (float *)&eyes.cur;
+  for (int i = 0; i < 8; i++) c[i] = smoothDamp(c[i], t[i], eyes.vel[i], st, dt);
 
   // ---- looking around ----
   bool still = (m == MOOD_SLEEP || m == MOOD_DEEP || m == MOOD_YAWN);
@@ -985,27 +1223,27 @@ static void eyesUpdate(float dt, uint32_t now, Mood m) {
   else if (m == MOOD_SNIFF)  { eyes.tLookX = 0.25f * sinf(now * 0.012f); eyes.tLookY = 0.3f; }
   else if (now >= eyes.nextLook) {
     eyes.tLookX = random(-100, 101) / 100.0f; eyes.tLookY = random(-70, 71) / 100.0f;
-    uint32_t span = 1700;
-    eyes.nextLook = now + span + random(0, span);
+    eyes.nextLook = now + 1700 + random(0, 1700);
   }
-  float kl = 1.0f - expf(-dt / klTau);
-  approach(eyes.lookX, eyes.tLookX, kl);
-  approach(eyes.lookY, eyes.tLookY, kl);
+  eyes.lookX = smoothDamp(eyes.lookX, eyes.tLookX, eyes.vLX, klTau, dt);
+  eyes.lookY = smoothDamp(eyes.lookY, eyes.tLookY, eyes.vLY, klTau, dt);
 
-  // ---- blinking ----
+  // ---- blinking: timeline with ease-in close / smoothstep open ----
   bool noBlink = still || (m == MOOD_DREAM);
   if (noBlink) { eyes.blink = 0; eyes.blinking = false; }
   else {
     bool slow = (m == MOOD_SLEEPY);
     if (!eyes.blinking && now >= eyes.nextBlink) {
-      eyes.blinking = true; eyes.blinkEnd = now + (slow ? 230 : 110);
-      eyes.nextBlink = now + (slow ? 1400 + random(0, 1800) : 2200 + random(0, 3500));
-      if (!slow && random(0, 4) == 0) eyes.nextDouble = now + 260;
+      eyes.blinking = true; eyes.blinkStart = now; eyes.slowBlink = slow;
+      eyes.nextBlink = now + (slow ? 1400 + random(0, 1800) : (random(0, 4) == 0 ? 420 : 2200 + random(0, 3500)));
     }
-    if (eyes.nextDouble && now >= eyes.nextDouble) { eyes.blinking = true; eyes.blinkEnd = now + 110; eyes.nextDouble = 0; }
-    if (eyes.blinking && now >= eyes.blinkEnd) eyes.blinking = false;
-    float tc = slow ? (eyes.blinking ? 0.07f : 0.10f) : (eyes.blinking ? 0.025f : 0.045f);
-    approach(eyes.blink, eyes.blinking ? 1.0f : 0.0f, 1.0f - expf(-dt / tc));
+    if (eyes.blinking) {
+      float cd = eyes.slowBlink ? 170.0f : 80.0f, od = eyes.slowBlink ? 280.0f : 150.0f;
+      float tt = (float)(now - eyes.blinkStart);
+      if (tt < cd) { float x = tt / cd; eyes.blink = x * x; }
+      else if (tt < cd + od) { float x = 1.0f - (tt - cd) / od; eyes.blink = x * x * (3.0f - 2.0f * x); }
+      else { eyes.blink = 0; eyes.blinking = false; }
+    } else eyes.blink = 0;
   }
 
   // ---- breathing / bobbing ----
@@ -1021,36 +1259,43 @@ static void eyesUpdate(float dt, uint32_t now, Mood m) {
     default: break;
   }
   eyes.bob = sinf(now * sp * 6.2832f) * amp;
+
+  // ---- geometry used by the strip renderer (logical units) ----
+  float micro = still ? 0.0f : 0.45f * sinf(now * 0.0013f) + 0.25f * sinf(now * 0.0029f + 1.0f);
+  eyes.gLook = eyes.lookX * 8.0f + micro;
+  float hm = 1.0f + eyes.cur.asym * 0.25f;
+  float half = eyes.cur.h * max(hm, 2.0f - hm) * 0.5f;
+  float cy = 56.0f + eyes.lookY * 6.0f + eyes.bob;
+  eyes.gCy = clampf(cy, 4.0f + half, 86.0f - half);     // keep tall eyes clear of the mouth
+  eyes.gHm = hm;
 }
 
-static void fillSpan(float x0, float x1, int y) {
-  int a = (int)lroundf(x0), b = (int)lroundf(x1);
-  if (b > a) cv->drawFastHLine(a, y, b - a, eyeC);
-}
-
-// Draws one eye row by row. hm = height multiplier of this eye (asym).
-static void drawEye(float cx, float cy, float u /* +1 left eye, -1 right eye */, float hm) {
+// one eye, anti-aliased on every edge.  cx/cy in pixels, u: +1 left eye, -1 right eye, hm: height multiplier
+static void drawEyeP(float cx, float cy, float u, float hm) {
   const EyeP &p = eyes.cur;
-  float effH = max(3.0f, p.h * hm * (1.0f - eyes.blink * 0.92f));
-  float w = p.w, r = min(p.r, min(effH * 0.5f, w * 0.5f));
-  float top = cy - effH * 0.5f, bottom = top + effH;
-  float left = cx - w * 0.5f;
+  float w = p.w * LS * (1.0f + eyes.blink * 0.06f);          // slight squash while blinking
+  float effH = max(5.0f, p.h * LS * hm * (1.0f - eyes.blink * 0.93f));
+  float r = min(p.r * LS, min(effH * 0.5f, w * 0.5f));
+  float top = cy - effH * 0.5f, bottom = top + effH, left = cx - w * 0.5f;
+  if (!rowVis((int)top - 2, (int)bottom + 2)) return;
 
   float B = effH * p.lidSlope * u / (w * 0.5f);
   float A = top + effH * p.lidFlat - B * cx;
   float R = w * 0.62f;
   float ccy = bottom + R - p.happy * effH * 0.62f;
+  bool lid = p.lidFlat > 0.001f || fabsf(p.lidSlope) > 0.001f;
 
-  for (int y = (int)floorf(top); y <= (int)ceilf(bottom); y++) {
-    float yc = y + 0.5f;
-    if (yc < top || yc > bottom) continue;
+  int ys = max((int)floorf(top), oy), ye = min((int)ceilf(bottom), oy + STRIP_H);
+  for (int y = ys; y < ye; y++) {
+    float vc = clampf(min(y + 1.0f, bottom) - max((float)y, top), 0, 1);
+    float yc = clampf(y + 0.5f, top + 0.5f, bottom - 0.5f);
     float dT = yc - top, dB = bottom - yc, inset = 0;
     if (dT < r)      { float q = r - dT; inset = r - sqrtf(max(0.0f, r * r - q * q)); }
     else if (dB < r) { float q = r - dB; inset = r - sqrtf(max(0.0f, r * r - q * q)); }
     float x0 = left + inset, x1 = left + w - inset;
 
-    if (p.lidFlat > 0.001f || fabsf(p.lidSlope) > 0.001f) {
-      if (fabsf(B) < 1e-4f) { if (A > yc) continue; }
+    if (lid) {
+      if (fabsf(B) < 1e-4f) { vc *= clampf(y + 1.0f - A, 0, 1); if (vc <= 0) continue; }
       else {
         float xb = (yc - A) / B;
         if (B > 0) x1 = min(x1, xb); else x0 = max(x0, xb);
@@ -1058,130 +1303,115 @@ static void drawEye(float cx, float cy, float u /* +1 left eye, -1 right eye */,
     }
     if (p.lidBot > 0.001f && yc > bottom - effH * p.lidBot) continue;
 
+    uint8_t a = (uint8_t)(255.0f * vc);
     if (p.happy > 0.01f) {
       float dy = yc - ccy;
       if (fabsf(dy) < R) {
         float hw = sqrtf(R * R - dy * dy);
-        fillSpan(x0, min(x1, cx - hw), y);
-        fillSpan(max(x0, cx + hw), x1, y);
+        spanAA(x0, min(x1, cx - hw), y, eyeC, a);
+        spanAA(max(x0, cx + hw), x1, y, eyeC, a);
         continue;
       }
     }
-    fillSpan(x0, x1, y);
+    spanAA(x0, x1, y, eyeC, a);
   }
-  // small glint on open eyes
-  if (p.lidFlat < 0.05f && p.happy < 0.2f && effH > 22 && eyes.blink < 0.3f) {
-    int gr = effH > 40 ? 3 : 2;
+  // glints on open eyes
+  if (p.lidFlat < 0.05f && p.happy < 0.2f && effH > 44 && eyes.blink < 0.3f) {
+    float gr = effH > 80 ? 6.0f : 4.0f;
     uint16_t gc = (eyeC == WHITE) ? rgb565(170, 205, 255) : WHITE;
-    cv->fillCircle((int)(cx + w * 0.16f), (int)(top + effH * 0.30f), gr, gc);
+    fillCircleAA(cx + w * 0.16f, top + effH * 0.30f, gr, gc);
+    fillCircleAA(cx - w * 0.14f, bottom - effH * 0.22f, gr * 0.45f, gc, 170);
   }
 }
 
-// ---- small drawing helpers for mouths / decorations ----
-static void drawFanIcon(int cx, int cy, bool spin, uint32_t now, uint16_t col) {
-  float a = spin ? now * 0.012f : 0.0f;
-  for (int i = 0; i < 3; i++) {
-    float t = a + i * 2.0944f;
-    cv->drawLine(cx, cy, cx + (int)(5 * cosf(t)), cy + (int)(5 * sinf(t)), col);
-    cv->drawLine(cx + (int)(5 * cosf(t)), cy + (int)(5 * sinf(t)),
-                 cx + (int)(4 * cosf(t + 0.8f)), cy + (int)(4 * sinf(t + 0.8f)), col);
-  }
-  cv->fillCircle(cx, cy, 1, col);
-}
-static void smile(int cx, int my, int hw, float depth, uint16_t col) {
-  int px = cx - hw, py = my;
-  for (int x = -hw; x <= hw; x++) {
-    int y = my - 2 + (int)(depth * (1.0f - (float)(x * x) / (float)(hw * hw)));
-    if (x > -hw) cv->drawLine(px, py, cx + x, y, col);
-    px = cx + x; py = y;
-  }
-}
-static void sparkle(int x, int y, int s, uint16_t c) {
-  cv->drawFastHLine(x - s, y, 2 * s + 1, c); cv->drawFastVLine(x, y - s, 2 * s + 1, c);
-}
-static void heart(int x, int y, int r, uint16_t c) {
-  cv->fillCircle(x - r, y, r, c); cv->fillCircle(x + r, y, r, c);
-  cv->fillTriangle(x - 2 * r, y + 1, x + 2 * r, y + 1, x, y + 3 * r, c);
-}
-static void zzz(uint32_t now, int n, float period) {
-  for (int k = 0; k < n; k++) {
-    float ph = fmodf(now / 1000.0f + k * (period / 3.0f), period) / period;
-    int x = 112 + k * 10 + (int)(3 * sinf(ph * 9));
-    int y = 90 - (int)(ph * 70);
-    cv->drawChar(x, y, 'Z', fxC, fxC, 1 + (k > 1));
-  }
-}
-
+// ---- mouths / decorations (logical 160x120 coordinates x LS) ----
 static void drawMouth(Mood m, uint32_t now) {
-  int cx = 80, my = 96;
+  const float cx = 80 * LS, my = 96 * LS;
   switch (m) {
-    case MOOD_HAPPY:    smile(cx, my, 9, 5.0f, fxC); break;
-    case MOOD_RELAX:    smile(cx, my, 8, 2.5f, fxC); break;
-    case MOOD_SURPRISE: cv->drawCircle(cx, my + 1, 4, fxC); cv->drawCircle(cx, my + 1, 3, fxC); break;
-    case MOOD_CUTE: {                                   // cat-style "w" mouth
-      cv->drawLine(cx - 6, my - 1, cx - 3, my + 2, fxC); cv->drawLine(cx - 3, my + 2, cx, my - 1, fxC);
-      cv->drawLine(cx, my - 1, cx + 3, my + 2, fxC);     cv->drawLine(cx + 3, my + 2, cx + 6, my - 1, fxC);
+    case MOOD_HAPPY:    smileAA(cx, my - 4, 18, 10, 3.2f, fxC); break;
+    case MOOD_RELAX:    smileAA(cx, my - 4, 16, 5, 3.0f, fxC); break;
+    case MOOD_SURPRISE: ringAA(cx, my + 2, 6.5f, 3.0f, fxC); break;
+    case MOOD_CUTE: {                                       // cat-style "w" mouth
+      lineAA(cx - 13, my - 2, cx - 6.5f, my + 4, 2.8f, fxC); lineAA(cx - 6.5f, my + 4, cx, my - 2, 2.8f, fxC);
+      lineAA(cx, my - 2, cx + 6.5f, my + 4, 2.8f, fxC);     lineAA(cx + 6.5f, my + 4, cx + 13, my - 2, 2.8f, fxC);
       break;
     }
     case MOOD_YAWN: {
       float ph = 0.5f + 0.5f * sinf(now * 0.004f);
-      int rr = 2 + (int)(6 * ph);
-      cv->fillCircle(cx, my + 2, rr, fxC);
-      if (rr > 3) cv->fillCircle(cx, my + 2, rr - 2, 0x0000);
+      float rr = 4.0f + 12.0f * ph;
+      fillCircleAA(cx, my + 4, rr, fxC);
+      if (rr > 6.5f) fillCircleAA(cx, my + 4, rr - 3.5f, 0x0000);
       break;
     }
-    case MOOD_SNIFF: {                                  // little nose twitching
-      int tw = (int)(1.5f * sinf(now * 0.03f));
-      cv->fillRoundRect(cx - 4 + tw, my - 3, 8, 6, 3, fxC);
+    case MOOD_SNIFF: {                                      // little nose twitching
+      float tw = 3.0f * sinf(now * 0.03f);
+      fillRRect(cx - 8 + tw, my - 6, 16, 12, 6, fxC);
       break;
     }
-    default: break;                                     // no mouth in normal sleep animations
+    default: break;
+  }
+}
+
+static void zzzFx(uint32_t now, int n, float period) {
+  for (int k = 0; k < n; k++) {
+    float ph = fmodf(now / 1000.0f + k * (period / 3.0f), period) / period;
+    float x = 224 + k * 20 + 6.0f * sinf(ph * 9);
+    float y = 180 - ph * 140;
+    float sz = 9.0f + 11.0f * ph;
+    float fade = clampf(min(ph * 8.0f, (1.0f - ph) * 2.5f), 0, 1);
+    zAA(x, y, sz, fxC, (uint8_t)(255 * fade));
   }
 }
 
 static void drawDecor(Mood m, uint32_t now) {
   switch (m) {
-    case MOOD_SLEEP:  zzz(now, 3, 2.25f); break;
-    case MOOD_DEEP:   zzz(now, 3, 3.2f);  break;
-    case MOOD_SLEEPY: zzz(now, 1, 3.0f);  break;
+    case MOOD_SLEEP:  zzzFx(now, 3, 2.25f); break;
+    case MOOD_DEEP:   zzzFx(now, 3, 3.2f);  break;
+    case MOOD_SLEEPY: zzzFx(now, 1, 3.0f);  break;
     case MOOD_DREAM: {
       uint16_t c = rgb565(210, 215, 255);
-      cv->fillCircle(112, 84, 1, c); cv->fillCircle(118, 74, 2, c); cv->fillCircle(125, 62, 3, c);
-      cv->drawCircle(136, 36, 14, c);
-      int kind = (now / 1600) % 3;                     // dream content: heart -> star -> fan
-      if (kind == 0) heart(136, 33, 3, rgb565(255, 120, 160));
-      else if (kind == 1) sparkle(136, 36, 5, rgb565(255, 230, 90));
-      else drawFanIcon(136, 36, true, now, rgb565(120, 200, 255));
+      fillCircleAA(224, 168, 2.5f, c); fillCircleAA(236, 148, 4.5f, c); fillCircleAA(250, 124, 6.5f, c);
+      ringAA(272, 72, 28, 2.6f, c);
+      int kind = (now / 1600) % 3;                           // dream content: heart -> star -> fan
+      float ph = (now % 1600) / 1600.0f;
+      float fade = clampf(min(ph * 6.0f, (1.0f - ph) * 6.0f), 0, 1);
+      if (kind == 0) heartAA(272, 70, 10, rgb565(255, 120, 160), (uint8_t)(255 * fade));
+      else if (kind == 1) sparkleAA(272, 72, 12, rgb565(255, 230, 90), (uint8_t)(255 * fade));
+      else if (fade > 0.5f) drawFanLogo(272, 72, 15, now * 0.012f, rgb565(120, 200, 255), 0x0000);
       break;
     }
     case MOOD_HAPPY: {
-      static const int16_t sx[4] = {16, 144, 30, 130}, sy[4] = {20, 22, 46, 44};
+      static const int16_t sx[4] = {32, 288, 60, 260}, sy[4] = {40, 44, 92, 88};
       for (int i = 0; i < 4; i++) {
-        if (((now / 160) + i) % 3 == 0) continue;
-        sparkle(sx[i], sy[i], 3, rgb565(255, 230, 90));
+        float tw = 0.5f + 0.5f * sinf(now * 0.011f + i * 1.7f);      // twinkle
+        sparkleAA(sx[i], sy[i], 3.0f + 7.0f * tw, rgb565(255, 230, 90), (uint8_t)(120 + 135 * tw));
       }
       break;
     }
     case MOOD_SURPRISE:
-      cv->fillRoundRect(134, 8, 5, 11, 2, fxC); cv->fillRoundRect(134, 21, 5, 5, 2, fxC);
-      cv->drawLine(16, 10, 24, 16, fxC); cv->drawLine(10, 22, 20, 24, fxC);
+      fillRRect(268, 16, 10, 22, 5, fxC); fillCircleAA(273, 50, 5.2f, fxC);
+      lineAA(32, 20, 48, 32, 2.8f, fxC); lineAA(20, 44, 40, 48, 2.8f, fxC); lineAA(24, 70, 42, 64, 2.8f, fxC);
       break;
     case MOOD_THINK:
-      for (int i = 0; i < 3; i++) cv->fillCircle(112 + i * 9, 12, ((now / 250) % 3 == (uint32_t)i) ? 3 : 2, fxC);
+      for (int i = 0; i < 3; i++) fillCircleAA(224 + i * 18, 24, ((now / 250) % 3 == (uint32_t)i) ? 6.0f : 4.0f, fxC);
       break;
-    case MOOD_CURIOUS:
-      cv->drawChar(134, 8 + (((now / 200) & 1) ? 1 : 0), '?', fxC, fxC, 2);
+    case MOOD_CURIOUS: {
+      int base = 44 + (int)(2.0f * sinf(now * 0.02f));
+      textC("?", 272, base, fxC, &FreeSansBold24pt7b);
       break;
+    }
     case MOOD_RELAX:
-      if ((now / 700) & 1) sparkle(134, 14, 3, fxC);
+      if ((now / 700) & 1) sparkleAA(268, 28, 7, fxC);
       break;
     case MOOD_CUTE: {
-      cv->fillRoundRect(22, 82, 15, 7, 3, rgb565(255, 90, 140));
-      cv->fillRoundRect(123, 82, 15, 7, 3, rgb565(255, 90, 140));
-      static const int16_t hx[3] = {136, 24, 128};
+      uint16_t pink = rgb565(255, 90, 140);
+      fillRRect(44, 164, 30, 14, 7, pink, 220);
+      fillRRect(246, 164, 30, 14, 7, pink, 220);
+      static const int16_t hx[3] = {272, 48, 256};
       for (int i = 0; i < 3; i++) {
         float ph = fmodf(now / 1000.0f + i * 0.6f, 1.8f) / 1.8f;
-        heart(hx[i], 110 - (int)(ph * 80), 2 + (i == 0), rgb565(255, 235, 245));
+        float fade = clampf(min(ph * 6.0f, (1.0f - ph) * 3.0f), 0, 1);
+        heartAA(hx[i], 220 - ph * 160, 5.0f + (i == 0 ? 2.0f : 0.0f), rgb565(255, 235, 245), (uint8_t)(255 * fade));
       }
       break;
     }
@@ -1233,40 +1463,42 @@ static Mood runDirector(Director &d, const Scene *sc, uint8_t n, uint32_t now, M
   return (Mood)sc[d.scene].p[d.ph].m;
 }
 
-static void drawSleepScreen(uint32_t now, float dt) {
+// once per frame: pick the mood and advance the eye state
+static void sleepPrepare(uint32_t now, float dt) {
   uint32_t idle = now - lastActivityMs;
   static Mode prevMode = M_COOL;
   if (mode != prevMode) { prevMode = mode; dirReset(dirSleep, 0); }
 
   Mood mood;
   if (idle < 3000)       mood = MOOD_RELAX;        // just touched: awake and calm
-  else if (idle < 10000) mood = MOOD_SLEEPY;       // drowsy (before the backlight dims)
+  else if (idle < 10000) mood = MOOD_SLEEPY;       // drowsy
   else mood = runDirector(dirSleep, SLEEP_SC, SLEEP_N, now, MOOD_SLEEP, 600, 2000);
   if (idle < 10000) dirReset(dirSleep, 0);
 
   eyeC = PAL[eyeColIdx]; fxC = PAL[fxColIdx];
   eyesUpdate(dt, now, mood);
-  cv->fillScreen(0x0000);                           // pure black background
+}
 
-  int look = (int)lroundf(eyes.lookX * 8.0f), lookV = (int)lroundf(eyes.lookY * 6.0f);
-  float cy = 56 + lookV + eyes.bob;
-  float hm = 1.0f + eyes.cur.asym * 0.25f;
-  float half = eyes.cur.h * max(hm, 2.0f - hm) * 0.5f;
-  cy = clampf(cy, 4 + half, 86.0f - half);          // keep tall eyes clear of the mouth
-  drawEye(80 - 30 + look, cy, +1.0f, hm);
-  drawEye(80 + 30 + look, cy, -1.0f, 2.0f - hm);
-  drawMouth(mood, now);
-  drawDecor(mood, now);
+static void renderSleep(uint32_t now) {
+  memset(fb, 0, SCR_W * STRIP_H * sizeof(uint16_t));       // pure black background
+  float cy = eyes.gCy * LS, hm = eyes.gHm;
+  drawEyeP((80 - 30) * LS + eyes.gLook * LS, cy, +1.0f, hm);
+  drawEyeP((80 + 30) * LS + eyes.gLook * LS, cy, -1.0f, 2.0f - hm);
+  drawMouth(eyes.mood, now);
+  drawDecor(eyes.mood, now);
 }
 
 // ---------------------------------------------------------------------
-//  Frame
+//  Frame: render 8 strips, DMA each one while the next is being drawn
 // ---------------------------------------------------------------------
 static uint32_t lastFrameMs = 0;
+enum { SC_MAIN = 0, SC_SLEEP, SC_SET };
+
 static void uiFrame(uint32_t now) {
   float dt = clampf((now - lastFrameMs) / 1000.0f, 0.001f, 0.1f);
   lastFrameMs = now;
   SensorSnap s = getSensor();
+
   // smoothed display temperature (less jumping); control uses the unsmoothed value
   static float dispT = NAN; static uint32_t dispSeq = 0;
   if (s.valid) {
@@ -1274,7 +1506,9 @@ static void uiFrame(uint32_t now) {
   } else dispT = NAN;
   SensorSnap sd = s; if (s.valid) sd.real = dispT;
 
-  if (calUi) drawSettings(s);
+  // which screen
+  int scn;
+  if (calUi) scn = SC_SET;
   else {
     bool eyesMode = (mode == M_SLEEP);
 #if EYES_DURING_COOL
@@ -1282,10 +1516,35 @@ static void uiFrame(uint32_t now) {
 #endif
     // while the user turns an encoder / changes channel the normal UI is shown, even in sleep
     if (now < adjustUntil || now < chToastUntil) eyesMode = false;
-    if (eyesMode) drawSleepScreen(now, dt);
-    else drawMainUI(sd, now);
+    scn = eyesMode ? SC_SLEEP : SC_MAIN;
   }
-  pushFrame();
+  static int lastScn = -1; static uint32_t sceneMs = 0;
+  if (scn != lastScn) { lastScn = scn; sceneMs = now; }
+  uint32_t el = now - sceneMs;
+  uint8_t fadeA = el >= 220 ? 255 : (uint8_t)(el * 255 / 220);
+
+  // per-frame animation state
+  if (scn == SC_SLEEP) sleepPrepare(now, dt);
+  fanAng += (g_outFan > 1 ? 3.0f + 0.15f * g_outFan : 0.0f) * dt;
+  if (fanAng > 6.2832f) fanAng -= 6.2832f;
+  fanBarV  = uiSmooth(fanBarV,  fanCmdPct / 100.0f, fanBarVel, 0.10f, dt);
+  float tgtBar = (sd.valid && setpointC > 0) ? clampf(sd.real / (float)setpointC, 0, 1) : 0;
+  tempBarV = uiSmooth(tempBarV, tgtBar, tempBarVel, 0.12f, dt);
+
+  tft.startWrite();
+  for (int y0 = 0, i = 0; y0 < SCR_H; y0 += STRIP_H, i++) {
+    cv = cvs[i & 1]; fb = cv->getBuffer(); oy = y0;
+    switch (scn) {
+      case SC_SET:   renderSettings(s); break;
+      case SC_SLEEP: renderSleep(now);  break;
+      default:       renderMain(sd, now); break;
+    }
+    if (fadeA < 255) { uint16_t *p = fb; for (int k = 0; k < SCR_W * STRIP_H; k++, p++) *p = mix565(0, *p, fadeA); }
+    if (dmaOk) { tft.dmaWait(); tft.pushImageDMA(0, y0, SCR_W, STRIP_H, fb); }
+    else tft.pushImage(0, y0, SCR_W, STRIP_H, fb);
+  }
+  if (dmaOk) tft.dmaWait();
+  tft.endWrite();
 }
 
 // =====================================================================
@@ -1355,7 +1614,11 @@ static void serialCmd(char *l) {
   if (!strcmp(l, "help")) {
     Serial.println(F("set N | fan N | offset N | fanmin N | cal 0/1 | calrow F T V | caltbl | calreset | pid kp ki kd | on | off | save"));
     Serial.println(F("ch N(1-4) | chset N T F | chlist | chreset | autooff MIN(0=off) | mute 0/1 | eyecol 0-7 | fxcol 0-7"));
+    Serial.println(F("display: inv 0/1 (invert colours) | bgr 0/1 (swap red/blue) | flip 0-3 (mirror/rotate)  -> then 'save'"));
   }
+  else if (sscanf(l, "inv %d", &n) == 1)  { dispInv = clampi(n, 0, 1);  applyPanelCfg(); markDirty(millis()); }
+  else if (sscanf(l, "bgr %d", &n) == 1)  { dispBgr = clampi(n, 0, 1);  applyPanelCfg(); markDirty(millis()); }
+  else if (sscanf(l, "flip %d", &n) == 1) { dispFlip = clampi(n, 0, 3); applyPanelCfg(); markDirty(millis()); }
   else if (sscanf(l, "set %d", &n) == 1)    { setpointC = clampi(n, SET_MIN_C, SET_MAX_C); g_setpoint = setpointC; syncChannel(); markDirty(millis()); }
   else if (sscanf(l, "fan %d", &n) == 1)    { fanCmdPct = clampi(n, FAN_MIN_PCT, FAN_MAX_PCT); syncChannel(); markDirty(millis()); }
   else if (sscanf(l, "offset %d", &n) == 1) { g_offset = clampi(n, -100, 100); markDirty(millis()); }
@@ -1421,6 +1684,7 @@ void setup() {
   pinMode(PIN_HEATER, OUTPUT); digitalWrite(PIN_HEATER, LOW);
   pinMode(PIN_BUZZER, OUTPUT); digitalWrite(PIN_BUZZER, LOW);
   Serial.begin(115200);
+  Serial.println(F("boot..."));
 
   pinMode(PIN_TC_CS, OUTPUT); digitalWrite(PIN_TC_CS, HIGH);
   pinMode(PIN_TC_SCK, OUTPUT); digitalWrite(PIN_TC_SCK, LOW);
@@ -1436,7 +1700,8 @@ void setup() {
   PWM_SETUP(PIN_HEATER, CH_HEATER, HEATER_PWM_HZ, 10); PWM_WRITE(PIN_HEATER, CH_HEATER, 0);
 #endif
   PWM_SETUP(PIN_FAN, CH_FAN, FAN_PWM_HZ, 10);          PWM_WRITE(PIN_FAN, CH_FAN, 0);
-  PWM_SETUP(PIN_TFT_BL, CH_BL, 5000, 8);               PWM_WRITE(PIN_TFT_BL, CH_BL, 255);
+  // GPIO4 is the TFT reset now, so no backlight PWM unless PIN_TFT_BL is set to a free pin
+  if (PIN_TFT_BL >= 0) { PWM_SETUP(PIN_TFT_BL, CH_BL, 5000, 8); PWM_WRITE(PIN_TFT_BL, CH_BL, 255); }
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   esp_task_wdt_config_t wc = {.timeout_ms = 3000, .idle_core_mask = 0, .trigger_panic = true};
@@ -1452,15 +1717,24 @@ void setup() {
   tft.init();
   tft.setRotation(TFT_ROTATION);
   tft.setSwapBytes(true);              // canvas holds native RGB565, the panel wants big-endian
-  tft.fillScreen(TFT_BLACK);           // black side borders (the picture is 300 px wide on a 320 px panel)
-  buildScaleMaps();
-  cv = new GFXcanvas16(SCR_W, SCR_H);
-  if (!cv || !cv->getBuffer()) { Serial.println(F("canvas alloc failed")); delay(500); ESP.restart(); }
+  applyPanelCfg();                     // mirror fix + colour order + inversion (overrides User_Setup.h)
+  tft.fillScreen(TFT_BLACK);
+#if USE_DMA
+  dmaOk = tft.initDMA();
+#endif
+  Serial.println(dmaOk ? F("TFT init done (DMA)") : F("TFT init done"));
+
+  for (int i = 0; i < 2; i++) {
+    cvs[i] = new GFXcanvas16(SCR_W, STRIP_H);
+    if (!cvs[i] || !cvs[i]->getBuffer()) { Serial.println(F("canvas alloc failed")); delay(500); ESP.restart(); }
+    cvs[i]->setTextWrap(false);
+  }
+  cv = cvs[0]; fb = cv->getBuffer();
 
   encBegin(encT); encBegin(encF);
   randomSeed(esp_random());
   activity(millis());
-  Serial.println(F("SMD Blower ESP32 v6 (ILI9341) ready. type 'help'"));
+  Serial.println(F("SMD Blower ESP32 v7.0 (ILI9341 320x240) ready. type 'help'"));
 }
 
 void loop() {
@@ -1476,20 +1750,22 @@ void loop() {
 
   if (settingsDirty && now - settingsDirtyMs > 2500 && !calUi) saveSettings();
 
-  // ---- sleep: power saving (CPU 80 MHz, backlight dim -> off) ----
+  // ---- sleep: power saving (CPU 160 MHz, backlight dim -> off only if BL pin is controlled) ----
   bool sleeping = (mode == M_SLEEP);
   if (sleeping) {
-    setCpu(80);
-    uint32_t idle = now - lastActivityMs;
-    if (idle > 60000) { if (blLevel) setBacklight(0); }
-    else if (idle > 10000) { if (blLevel != 35) setBacklight(35); }
-    else if (blLevel != 255) setBacklight(255);
+    setCpu(160);                       // 160 keeps the 320x240 eye animation smooth
+    if (PIN_TFT_BL >= 0) {
+      uint32_t idle = now - lastActivityMs;
+      if (idle > 60000) { if (blLevel) setBacklight(0); }
+      else if (idle > 10000) { if (blLevel != 35) setBacklight(35); }
+      else if (blLevel != 255) setBacklight(255);
+    }
   } else {
     setCpu(240);
-    if (blLevel != 255) setBacklight(255);
+    if (PIN_TFT_BL >= 0 && blLevel != 255) setBacklight(255);
   }
 
-  uint32_t period = !sleeping ? 33 : (blLevel == 255 ? 50 : (blLevel ? 100 : 250));
+  uint32_t period = (blLevel == 255) ? 33 : (blLevel ? 100 : 250);
   if (!(sleeping && blLevel == 0 && now - lastFrameMs < 1000) && now - lastFrameMs >= period) uiFrame(now);
 
   serialStatus(now);
